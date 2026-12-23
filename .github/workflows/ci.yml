@@ -1,0 +1,200 @@
+# Continuous integration and delivery for ShortLink.
+#
+# Three jobs, in order: build and test, prove the whole stack works, then
+# package the image and publish it to the GitHub Container Registry.
+# A pull request runs the first two and builds the image without pushing it.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # lets the pipeline be started by hand from the Actions tab
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ---------------------------------------------------------------- 1. build
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          # Caches ~/.npm between runs, which takes npm ci from about 40
+          # seconds to about 10.
+          cache: npm
+
+      # ci, not install: it installs exactly what package-lock.json pins and
+      # fails if the lock file and package.json disagree.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check types
+        run: npm run typecheck
+
+      - name: Run the test suite
+        run: npm test
+
+      - name: Compile TypeScript
+        run: npm run build
+
+      - name: Keep the compiled output
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  # ------------------------------------------------- 2. end to end smoke test
+  # Starts the real stack the same way a marker would, sends traffic through
+  # it, and then asks Prometheus and Loki whether they actually saw it.
+  smoke-test:
+    name: End to end smoke test
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose up -d --build
+
+      - name: Wait for the application to report healthy
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3000/health > /dev/null; then
+              echo "Application is healthy after $((i * 2)) seconds"
+              curl -s http://localhost:3000/health | jq .
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::The application never became healthy"
+          docker compose logs app
+          exit 1
+
+      - name: Send traffic through the service
+        run: |
+          # Successful creations and redirects
+          for i in $(seq 1 15); do
+            code=$(curl -fsS -X POST http://localhost:3000/api/links \
+              -H 'content-type: application/json' \
+              -d "{\"url\":\"https://example.com/page-$i\"}" | jq -r .code)
+            curl -fsS -o /dev/null "http://localhost:3000/r/$code"
+          done
+          # Client errors (400 and 404) and server errors (500)
+          for i in $(seq 1 5); do
+            curl -s -o /dev/null -X POST http://localhost:3000/api/links \
+              -H 'content-type: application/json' -d '{"url":"not-a-url"}'
+            curl -s -o /dev/null "http://localhost:3000/r/missing$i"
+            curl -s -o /dev/null http://localhost:3000/api/boom
+          done
+          # Prometheus scrapes every 15 seconds; give it two chances.
+          sleep 35
+
+      - name: Prometheus is scraping the application
+        run: |
+          up=$(curl -fsS --get http://localhost:9090/api/v1/query \
+            --data-urlencode 'query=up{job="shortlink"}' \
+            | jq -r '.data.result[0].value[1] // "0"')
+          echo "up{job=\"shortlink\"} = $up"
+          [ "$up" = "1" ] || { echo "::error::Prometheus cannot scrape the application"; exit 1; }
+
+      - name: Prometheus recorded the traffic
+        run: |
+          total=$(curl -fsS --get http://localhost:9090/api/v1/query \
+            --data-urlencode 'query=sum(http_requests_total)' \
+            | jq -r '.data.result[0].value[1] // "0"')
+          errors=$(curl -fsS --get http://localhost:9090/api/v1/query \
+            --data-urlencode 'query=sum(http_requests_total{status_code=~"5.."})' \
+            | jq -r '.data.result[0].value[1] // "0"')
+          echo "Requests recorded: $total, of which 5xx: $errors"
+          [ "${total%%.*}" -gt 30 ] || { echo "::error::Prometheus did not record the traffic"; exit 1; }
+          [ "${errors%%.*}" -ge 5 ] || { echo "::error::The deliberate errors were not recorded"; exit 1; }
+
+      - name: Loki received the application logs
+        run: |
+          for i in $(seq 1 24); do
+            lines=$(curl -fsS --get http://localhost:3100/loki/api/v1/query_range \
+              --data-urlencode 'query={service_name="app"}' --data-urlencode 'limit=50' \
+              | jq '[.data.result[]?.values[]?] | length')
+            if [ "${lines:-0}" -gt 0 ]; then
+              echo "Loki holds $lines log lines from the application"
+              errs=$(curl -fsS --get http://localhost:3100/loki/api/v1/query_range \
+                --data-urlencode 'query={service_name="app", level="error"}' --data-urlencode 'limit=10' \
+                | jq '[.data.result[]?.values[]?] | length')
+              echo "of which error level: $errs"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::No application logs reached Loki"
+          docker compose logs alloy loki
+          exit 1
+
+      - name: Show the container logs
+        if: always()
+        run: docker compose logs --tail=40
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose down -v
+
+  # -------------------------------------------------------------- 3. package
+  package:
+    name: Package and publish image
+    needs: [build-and-test, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # needed to push to ghcr.io
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # GITHUB_TOKEN is created by Actions for this run only. No personal
+      # access token is stored anywhere in the repository.
+      - name: Log in to the GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Produces the tags and the OCI labels: a tag for the branch, one for
+      # the commit SHA, and "latest" only on the default branch.
+      - name: Work out the image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build the image, and push it unless this is a pull request
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Reuses layers from previous runs, so an unchanged dependency tree
+          # is not reinstalled on every push.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

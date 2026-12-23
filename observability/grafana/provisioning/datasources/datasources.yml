@@ -1,0 +1,26 @@
+# Data sources as code. Grafana reads this on start up, so a fresh container
+# already knows where Prometheus and Loki are and nothing has to be typed into
+# the user interface.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    # Fixed uid, because the dashboard JSON refers to the data source by uid.
+    uid: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      # Should match Prometheus's scrape_interval: it tells Grafana the
+      # smallest sensible step when it builds a query.
+      timeInterval: 15s
+      httpMethod: POST
+
+  - name: Loki
+    type: loki
+    access: proxy
+    uid: loki
+    url: http://loki:3100
+    jsonData:
+      maxLines: 1000

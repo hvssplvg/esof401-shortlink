@@ -1,0 +1,52 @@
+# Loki running as a single process with local disk storage. That is the
+# documented setup for development and for a small deployment, and it is what
+# makes Loki so much lighter than Elasticsearch: there is no cluster, no JVM
+# and no index of the log text, only an index of the labels.
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  # Loki is chatty at info level and would otherwise fill its own log.
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  # One copy of each chunk: there is only one Loki process here.
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # Seven days of logs is plenty for an assignment and keeps the disk small.
+  retention_period: 168h
+  # Needed by the log volume panel in Grafana's Explore view.
+  volume_enabled: true
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /loki/rules

@@ -1,0 +1,86 @@
+// Grafana Alloy: the agent that moves logs from Docker into Loki.
+//
+// The application knows nothing about any of this. It writes JSON to stdout,
+// Docker captures stdout, and Alloy reads it from the Docker socket. Swapping
+// Loki for something else would not change a line of application code.
+//
+// Written in Alloy's own configuration language: each block is a component,
+// and components are wired together by referring to one another's exports.
+
+// 1. Find the running containers, and notice new ones every five seconds.
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "5s"
+}
+
+// 2. Turn Docker's metadata into the labels the logs will be stored under.
+//    Only a few, and all low cardinality: labels are Loki's index, and a
+//    label with many possible values is the main way to make Loki slow.
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  // compose writes the service name ("app", "grafana", ...) as a label.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service_name"
+  }
+
+  // Container names arrive as "/shortlink-app"; drop the leading slash.
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+}
+
+// 3. Read the log stream of every discovered container.
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = { job = "docker" }
+  forward_to = [loki.process.parse.receiver]
+}
+
+// 4. Parse the application's JSON lines.
+//
+//    stage.match limits the parsing to the application container: Grafana,
+//    Prometheus and Loki write plain text, and trying to parse that as JSON
+//    would fail on every line.
+loki.process "parse" {
+  stage.match {
+    selector = "{service_name=\"app\"}"
+
+    // Pull fields out of the JSON body into temporary extracted values.
+    stage.json {
+      expressions = {
+        level      = "level",
+        service    = "service",
+        student_id = "student_id",
+      }
+    }
+
+    // Promote two of them to real labels. level is what makes the Grafana
+    // query {service_name="app", level="error"} possible, which is the log
+    // filtering the assignment asks to demonstrate.
+    stage.labels {
+      values = {
+        level   = "level",
+        service = "service",
+      }
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+// 5. Ship everything to Loki over the compose network.
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

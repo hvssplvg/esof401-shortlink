@@ -1,0 +1,54 @@
+# Alerting rules. Prometheus evaluates these every evaluation_interval and
+# shows them under Status -> Rules and Alerts.
+#
+# They are deliberately simple symptom based rules: is it up, is it failing,
+# is it slow. Alertmanager would be added next to turn a firing alert into an
+# email or a Slack message; this project stops at the rule itself.
+
+groups:
+  - name: shortlink-availability
+    rules:
+      # up is synthesised by Prometheus: 1 if the last scrape succeeded, 0 if
+      # it failed. "for: 1m" stops a single missed scrape from paging anyone.
+      - alert: ShortLinkDown
+        expr: up{job="shortlink"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ShortLink is not answering scrapes"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than a minute."
+
+  - name: shortlink-quality
+    rules:
+      # Share of responses that are server errors, over a five minute window.
+      # rate() works on counters and handles process restarts correctly.
+      # clamp_min keeps the expression from dividing by zero when idle.
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+            > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of requests are failing"
+          description: "The 5 minute server error rate is {{ $value | humanizePercentage }}."
+
+      # 95th percentile latency from the histogram buckets. The 95th rather
+      # than the average, because an average hides the slow tail that users
+      # actually notice.
+      - alert: SlowResponses
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "95th percentile response time is above one second"
+          description: "p95 latency is {{ $value | humanizeDuration }}."

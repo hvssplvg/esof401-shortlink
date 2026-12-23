@@ -1,0 +1,34 @@
+# Prometheus pulls metrics; it is never pushed to. Everything below is
+# therefore about where to look, how often, and what to call the results.
+
+global:
+  # Every target is read every 15 seconds. Shorter would store more points
+  # than a dashboard can show; longer and a short traffic burst is missed.
+  scrape_interval: 15s
+  # How often the alerting rules below are evaluated.
+  evaluation_interval: 15s
+  # Attached to every series this server stores, so metrics from several
+  # environments stay distinguishable if they are ever federated.
+  external_labels:
+    monitor: esof401-shortlink
+
+# Alerting rules live in their own file so that this one stays readable.
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # The application. "app" is the compose service name: Docker's own DNS
+  # resolves it on the shortlink network, so no IP address is ever written
+  # down and the stack survives a container being recreated.
+  - job_name: shortlink
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:3000"]
+        labels:
+          app: shortlink
+
+  # Prometheus scraping itself. Free, and it is the quickest way to tell a
+  # broken exporter from a broken Prometheus.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
